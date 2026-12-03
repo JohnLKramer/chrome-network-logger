@@ -3,7 +3,7 @@ import {
   isRecording,
   registerListeners,
   resumeIfRecording,
-  type AutoStopEvent,
+  type RecorderEvent,
   type StopResult,
 } from "./recorder";
 import { toggle, type ToggleUi } from "./toggle";
@@ -39,7 +39,12 @@ function showFailure(what: string, error: unknown): void {
   notify(`Network Logger: ${what}`, text);
 }
 
-function onAutoStop(event: AutoStopEvent): void {
+function onRecorderEvent(event: RecorderEvent): void {
+  if (event.kind === "warning") {
+    // Recording goes on; the badge stays ERR until the next stop or start.
+    showFailure("part of the traffic may be missing", event.message);
+    return;
+  }
   if (event.result === undefined) {
     showFailure("could not save the log", event.error);
     return;
@@ -55,7 +60,7 @@ function showStopped(result: StopResult): void {
 const ui: ToggleUi = { showRecording, showStopped, showFailure };
 
 // Top level, so the listeners exist whenever Chrome wakes the worker.
-registerListeners(onAutoStop);
+registerListeners(onRecorderEvent);
 chrome.action.onClicked.addListener((tab) => void toggle(tab, ui));
 
 resumeIfRecording()

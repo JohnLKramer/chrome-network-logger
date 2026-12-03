@@ -1,4 +1,13 @@
-import { config } from "./config";
+import {
+  AUTO_ATTACH,
+  NETWORK_ENABLE,
+  PROTOCOL_VERSION,
+  fetchBody,
+  fetchPostData,
+  message,
+  sendCommand,
+} from "./cdp";
+import { setUpChildSession } from "./child-targets";
 import { logFileName } from "./naming";
 import { NetworkLog, type LogEntry } from "./network-log";
 import { redactUrl } from "./redact";
@@ -25,19 +34,27 @@ export type StopResult = {
 // Reported for stops the recorder starts itself: tab closed, debugger
 // detached, or a dead recording found on resume.
 export type AutoStopEvent =
-  | { reason: StopReason; result: StopResult; error?: undefined }
-  | { reason: StopReason; error: unknown; result?: undefined };
+  | {
+      kind: "stopped";
+      reason: StopReason;
+      result: StopResult;
+      error?: undefined;
+    }
+  | { kind: "stopped"; reason: StopReason; error: unknown; result?: undefined };
 
-const PROTOCOL_VERSION = "1.3";
+// Something went wrong that leaves a gap in the log while recording goes
+// on (a child frame whose traffic could not be enabled, say).
+export type WarningEvent = { kind: "warning"; message: string };
 
-// Bodies up to the cap come inline; larger ones are fetched on demand.
-const NETWORK_ENABLE = { maxPostDataSize: config.maxBodyBytes };
+export type RecorderEvent = AutoStopEvent | WarningEvent;
 
 type Active = {
   state: RecordingState;
   log: NetworkLog;
   appends: Set<Promise<void>>;
   appendErrors: unknown[];
+  // Child sessions Chrome has reported detached.
+  goneSessions: Set<string>;
 };
 
 let active: Active | undefined;
@@ -45,63 +62,7 @@ let starting = false;
 let stopping: Promise<StopResult> | undefined;
 let resuming: Promise<StopReason | undefined> | undefined;
 let listenersRegistered = false;
-let onAutoStop: (event: AutoStopEvent) => void = () => {};
-
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-function sendCommand(
-  target: chrome.debugger.DebuggerSession,
-  method: string,
-  params?: object,
-): Promise<object | undefined> {
-  return chrome.debugger
-    .sendCommand(target, method, params)
-    .catch((error: unknown) => {
-      const where =
-        target.sessionId === undefined
-          ? `tab ${target.tabId}`
-          : `tab ${target.tabId} session ${target.sessionId}`;
-      throw new Error(`CDP ${method} failed on ${where}: ${message(error)}`);
-    });
-}
-
-async function fetchBody(
-  tabId: number,
-  requestId: string,
-  sessionId?: string,
-): Promise<{ body: string; base64Encoded: boolean }> {
-  const result = await sendCommand(
-    { tabId, ...(sessionId !== undefined && { sessionId }) },
-    "Network.getResponseBody",
-    { requestId },
-  );
-  if (result === undefined) {
-    throw new Error(
-      `Network.getResponseBody returned nothing for ${requestId}`,
-    );
-  }
-  return result as { body: string; base64Encoded: boolean };
-}
-
-async function fetchPostData(
-  tabId: number,
-  requestId: string,
-  sessionId?: string,
-): Promise<{ postData: string; base64Encoded?: boolean }> {
-  const result = await sendCommand(
-    { tabId, ...(sessionId !== undefined && { sessionId }) },
-    "Network.getRequestPostData",
-    { requestId },
-  );
-  if (result === undefined) {
-    throw new Error(
-      `Network.getRequestPostData returned nothing for ${requestId}`,
-    );
-  }
-  return result as { postData: string; base64Encoded?: boolean };
-}
+let report: (event: RecorderEvent) => void = () => {};
 
 function newActive(state: RecordingState, startSeq: number): Active {
   const appends = new Set<Promise<void>>();
@@ -128,7 +89,7 @@ function newActive(state: RecordingState, startSeq: number): Active {
     onEntry,
     startSeq,
   );
-  return { state, log, appends, appendErrors };
+  return { state, log, appends, appendErrors, goneSessions: new Set() };
 }
 
 // Events that arrive while a restarted worker is still loading its
@@ -138,14 +99,6 @@ function whenReady(run: () => void): void {
   else resuming.then(run, run);
 }
 
-function enableChildSession(tabId: number, sessionId: string): void {
-  sendCommand({ tabId, sessionId }, "Network.enable").catch(
-    (error: unknown) => {
-      console.error(`[network-logger] ${message(error)}`);
-    },
-  );
-}
-
 function handleEvent(
   source: chrome.debugger.DebuggerSession,
   method: string,
@@ -153,11 +106,24 @@ function handleEvent(
 ): void {
   whenReady(() => {
     if (active === undefined || source.tabId !== active.state.tabId) return;
+    const current = active;
     if (method === "Target.attachedToTarget") {
-      enableChildSession(active.state.tabId, String(params?.sessionId));
+      const sessionId = String(params?.sessionId);
+      setUpChildSession(
+        current.state.tabId,
+        sessionId,
+        () => current.goneSessions.has(sessionId),
+        (text) => report({ kind: "warning", message: text }),
+      );
       return;
     }
-    active.log.handle(method, params, source.sessionId);
+    if (method === "Target.detachedFromTarget") {
+      const sessionId = String(params?.sessionId);
+      current.goneSessions.add(sessionId);
+      current.log.flushSession(sessionId);
+      return;
+    }
+    current.log.handle(method, params, source.sessionId);
   });
 }
 
@@ -176,23 +142,24 @@ function handleTabRemoved(tabId: number): void {
 }
 
 // stopRecording already logs failures; this hands the outcome to whoever
-// registered for automatic stops so it can notify the user.
+// registered for recorder events so it can notify the user.
 async function autoStop(reason: StopReason): Promise<void> {
   try {
     const result = await stopRecording(reason);
-    onAutoStop({ reason, result });
+    report({ kind: "stopped", reason, result });
   } catch (error: unknown) {
-    onAutoStop({ reason, error });
+    report({ kind: "stopped", reason, error });
   }
 }
 
 // Call at the top level of the service worker so Chrome can wake it for
 // these events. Safe to call repeatedly: listeners are added only once, and
-// a passed callback replaces the previous one.
+// a passed callback replaces the previous one. The callback hears about
+// automatic stops and about warnings while recording goes on.
 export function registerListeners(
-  onStopped?: (event: AutoStopEvent) => void,
+  onEvent?: (event: RecorderEvent) => void,
 ): void {
-  if (onStopped !== undefined) onAutoStop = onStopped;
+  if (onEvent !== undefined) report = onEvent;
   if (listenersRegistered) return;
   listenersRegistered = true;
   chrome.debugger.onEvent.addListener(handleEvent);
@@ -237,11 +204,7 @@ async function attachAndEnable(tabId: number): Promise<void> {
   }
   try {
     await sendCommand({ tabId }, "Network.enable", NETWORK_ENABLE);
-    await sendCommand({ tabId }, "Target.setAutoAttach", {
-      autoAttach: true,
-      waitForDebuggerOnStart: false,
-      flatten: true,
-    });
+    await sendCommand({ tabId }, "Target.setAutoAttach", AUTO_ATTACH);
   } catch (error: unknown) {
     await chrome.debugger.detach({ tabId }).catch((detachError: unknown) => {
       console.error(

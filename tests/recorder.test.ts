@@ -33,6 +33,8 @@ let tabs: Map<number, Tab>;
 let attached: Set<number>;
 let attachError: string | undefined;
 let commands: Command[];
+// Keyed "<sessionId>:<method>"; the command rejects with the message.
+let commandErrors: Map<string, string>;
 let detaches: number[];
 let downloads: { url: string; filename: string }[];
 let downloadError: string | undefined;
@@ -101,6 +103,8 @@ function installFakeChrome(): void {
         params?: unknown,
       ) {
         commands.push({ target, method, params });
+        const failure = commandErrors.get(`${target.sessionId}:${method}`);
+        if (failure !== undefined) throw new Error(failure);
         if (method === "Network.getResponseBody") {
           return responseBody;
         }
@@ -255,6 +259,7 @@ beforeEach(async () => {
   attached = new Set();
   attachError = undefined;
   commands = [];
+  commandErrors = new Map();
   detaches = [];
   downloads = [];
   downloadError = undefined;
@@ -627,7 +632,7 @@ describe("automatic stop", () => {
   });
 
   it("reports a failed automatic stop to the listener and console.error", async () => {
-    const stops: { reason: string; error?: unknown }[] = [];
+    const stops: { kind: string; reason?: string; error?: unknown }[] = [];
     recorder.registerListeners((event) => stops.push(event));
     await recorder.startRecording(TAB);
     requestSent("r1", "https://app.example.com/api/1");
@@ -702,6 +707,126 @@ describe("child targets", () => {
       tabId: TAB,
       sessionId: "child-1",
     });
+  });
+});
+
+describe("child target setup", () => {
+  function attachChild(sessionId: string, parentSessionId?: string): void {
+    cdp(
+      "Target.attachedToTarget",
+      {
+        sessionId,
+        targetInfo: { type: "iframe", targetId: `t-${sessionId}` },
+        waitingForDebugger: false,
+      },
+      parentSessionId,
+    );
+  }
+
+  function commandsOn(sessionId: string): unknown[] {
+    return commands
+      .filter((c) => c.target.sessionId === sessionId)
+      .map((c) => [c.method, c.params]);
+  }
+
+  it("enables Network with maxPostDataSize and auto-attach on each child, so grandchildren are attached too", async () => {
+    recorder.registerListeners();
+    await recorder.startRecording(TAB);
+
+    attachChild("child-1");
+    attachChild("grand-1", "child-1");
+
+    const expected = [
+      ["Network.enable", { maxPostDataSize: 500_000 }],
+      [
+        "Target.setAutoAttach",
+        { autoAttach: true, waitForDebuggerOnStart: false, flatten: true },
+      ],
+    ];
+    await vi.waitFor(() => {
+      expect(commandsOn("child-1")).toEqual(expected);
+      expect(commandsOn("grand-1")).toEqual(expected);
+    });
+  });
+
+  it("reports a failed child setup as a warning and keeps recording", async () => {
+    const events: { kind: string; message?: string }[] = [];
+    recorder.registerListeners((event) => events.push(event));
+    await recorder.startRecording(TAB);
+    commandErrors.set("child-1:Network.enable", "Internal error");
+
+    attachChild("child-1");
+
+    await vi.waitFor(() => expect(events).toHaveLength(1));
+    expect(events[0].kind).toBe("warning");
+    expect(events[0].message).toMatch(
+      /Network\.enable.*child-1.*Internal error/,
+    );
+    expect(console.error).toHaveBeenCalled();
+    requestSent("r1", "https://app.example.com/api/1");
+    requestDone("r1");
+    const result = await recorder.stopRecording("user");
+    expect(result.entryCount).toBe(1);
+  });
+
+  it("only logs a child setup that failed because the target is already gone", async () => {
+    const events: unknown[] = [];
+    recorder.registerListeners((event) => events.push(event));
+    await recorder.startRecording(TAB);
+    commandErrors.set(
+      "child-1:Network.enable",
+      "No target with given id found",
+    );
+    commandErrors.set("child-2:Target.setAutoAttach", "Session not found");
+
+    attachChild("child-1");
+    attachChild("child-2");
+
+    await vi.waitFor(() =>
+      expect(console.error).toHaveBeenCalledWith(
+        expect.stringMatching(/child-2/),
+      ),
+    );
+    expect(console.error).toHaveBeenCalledWith(
+      expect.stringMatching(/child-1/),
+    );
+    expect(events).toEqual([]);
+  });
+
+  it("only logs a failure on a child session that has already detached", async () => {
+    const events: unknown[] = [];
+    recorder.registerListeners((event) => events.push(event));
+    await recorder.startRecording(TAB);
+    commandErrors.set("child-1:Target.setAutoAttach", "Internal error");
+
+    attachChild("child-1");
+    cdp("Target.detachedFromTarget", { sessionId: "child-1" });
+
+    await vi.waitFor(() =>
+      expect(console.error).toHaveBeenCalledWith(
+        expect.stringMatching(/child-1/),
+      ),
+    );
+    expect(events).toEqual([]);
+  });
+
+  it("a detached child's in-flight requests are written as incomplete so later entries are not held back", async () => {
+    recorder.registerListeners();
+    await recorder.startRecording(TAB);
+    attachChild("child-1");
+    requestSent("c1", "https://frame.example.com/api/hang", "child-1");
+    requestSent("r1", "https://app.example.com/api/1");
+    requestDone("r1");
+
+    cdp("Target.detachedFromTarget", { sessionId: "child-1" });
+
+    await persistedCount(store, 2);
+    const entries = await store.readEntries();
+    expect(entries.map((e) => [e.url, e.incomplete])).toEqual([
+      ["https://frame.example.com/api/hang", true],
+      ["https://app.example.com/api/1", undefined],
+    ]);
+    expect(entries[0].resBody).toBe("[unavailable: target detached]");
   });
 });
 
