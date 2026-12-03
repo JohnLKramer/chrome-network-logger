@@ -73,6 +73,10 @@ Give the agent the path to the file (or folder, for split logs) and say what you
 
 > Read `~/Downloads/network-logs/my-site/2026-12-03T10-42-session-example-com.jsonl`. It is a recording of me placing an order in the web UI. Work out which API calls do the work and write a script that makes them directly.
 
+### Agent skill
+
+`skills/automating-web-workflows-from-network-logs/` is a skill that teaches an agent to offer a recording when you describe a web process with no usable API, and to turn the log into a script. Copy or symlink the folder into your agent's skills directory (for Claude Code, `~/.claude/skills/`).
+
 ## What is logged and redacted
 
 **Captured:** XHR, fetch and document navigation requests, including iframes, workers and other targets attached to the tab (and their own children). Images, scripts, stylesheets and the like are skipped. Request headers include the ones Chrome adds on the wire, such as `Cookie`, and response headers include `Set-Cookie`; both are redacted.
