@@ -55,15 +55,88 @@ export async function resolveSessionFolder(title: string): Promise<string> {
   return uniqueFolderName(base, taken);
 }
 
-export function writeLog(
-  folder: string,
-  fileName: string,
-  entries: LogEntry[],
+export const MAX_PART_BYTES = 1_400_000;
+
+const encoder = new TextEncoder();
+
+function partFileName(fileName: string, part: number): string {
+  if (part === 1) return fileName;
+  const base = fileName.replace(/\.jsonl$/, "");
+  return `${base}-part${part}.jsonl`;
+}
+
+function splitIntoParts(entries: LogEntry[]): string[] {
+  const parts: string[] = [];
+  let current = "";
+  let currentBytes = 0;
+  for (const entry of entries) {
+    const line = `${JSON.stringify(entry)}\n`;
+    const lineBytes = encoder.encode(line).length;
+    if (lineBytes > MAX_PART_BYTES) {
+      throw new Error(
+        `Log entry seq ${entry.seq} is ${lineBytes} bytes as JSONL, over the ${MAX_PART_BYTES} byte limit for one download file`,
+      );
+    }
+    if (currentBytes + lineBytes > MAX_PART_BYTES) {
+      parts.push(current);
+      current = "";
+      currentBytes = 0;
+    }
+    current += line;
+    currentBytes += lineBytes;
+  }
+  if (current !== "" || parts.length === 0) parts.push(current);
+  return parts;
+}
+
+function waitForCompletion(
+  downloadId: number,
+  filename: string,
 ): Promise<void> {
-  const jsonl = entries.map((e) => `${JSON.stringify(e)}\n`).join("");
-  const url = `data:application/x-ndjson;base64,${toBase64Utf8(jsonl)}`;
-  const filename = `${ROOT_FOLDER}/${folder}/${fileName}`;
   return new Promise((resolve, reject) => {
+    const finish = (error?: Error): void => {
+      chrome.downloads.onChanged.removeListener(listener);
+      if (error === undefined) resolve();
+      else reject(error);
+    };
+    const interrupted = (reason: string | undefined): Error =>
+      new Error(
+        `chrome.downloads.download of ${filename} was interrupted: ${reason ?? "unknown error"}`,
+      );
+    const listener = (delta: chrome.downloads.DownloadDelta): void => {
+      if (delta.id !== downloadId || delta.state === undefined) return;
+      if (delta.state.current === "complete") finish();
+      else if (delta.state.current === "interrupted") {
+        finish(interrupted(delta.error?.current));
+      }
+    };
+    chrome.downloads.onChanged.addListener(listener);
+    // The download may have finished before the listener attached.
+    chrome.downloads.search({ id: downloadId }, (items) => {
+      const message = lastErrorMessage();
+      if (message !== undefined) {
+        finish(
+          new Error(
+            `chrome.downloads.search for ${filename} failed: ${message}`,
+          ),
+        );
+        return;
+      }
+      const item = items[0];
+      if (item === undefined) {
+        finish(
+          new Error(
+            `download ${downloadId} of ${filename} not found after start`,
+          ),
+        );
+      } else if (item.state === "complete") finish();
+      else if (item.state === "interrupted") finish(interrupted(item.error));
+    });
+  });
+}
+
+function startDownload(url: string, filename: string): Promise<void> {
+  return new Promise<number>((resolve, reject) => {
     chrome.downloads.download(
       { url, filename, conflictAction: "uniquify" },
       (downloadId) => {
@@ -84,8 +157,21 @@ export function writeLog(
           );
           return;
         }
-        resolve();
+        resolve(downloadId);
       },
     );
-  });
+  }).then((id) => waitForCompletion(id, filename));
+}
+
+export async function writeLog(
+  folder: string,
+  fileName: string,
+  entries: LogEntry[],
+): Promise<void> {
+  const parts = splitIntoParts(entries);
+  for (const [index, jsonl] of parts.entries()) {
+    const url = `data:application/x-ndjson;base64,${toBase64Utf8(jsonl)}`;
+    const filename = `${ROOT_FOLDER}/${folder}/${partFileName(fileName, index + 1)}`;
+    await startDownload(url, filename);
+  }
 }

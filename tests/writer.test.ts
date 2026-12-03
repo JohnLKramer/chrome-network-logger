@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { LogEntry } from "../src/network-log";
-import { resolveSessionFolder, writeLog } from "../src/writer";
+import { MAX_PART_BYTES, resolveSessionFolder, writeLog } from "../src/writer";
 
 type FakeItem = { filename: string };
 type DownloadOptions = {
@@ -14,6 +14,11 @@ let downloads: DownloadOptions[];
 let searchQueries: { filenameRegex?: string }[];
 let lastError: { message: string } | undefined;
 let failDownloadWith: string | undefined;
+let outcome: { state: "complete" | "interrupted"; error?: string };
+let outcomeTiming: "after-listener" | "before-listener";
+let listeners: ((d: unknown) => void)[];
+let nextId: number;
+let states: Map<number, { state: string; error?: string }>;
 
 function installFakeChrome(): void {
   const fake = {
@@ -23,10 +28,21 @@ function installFakeChrome(): void {
       },
     },
     downloads: {
+      onChanged: {
+        addListener: (l: (d: unknown) => void) => listeners.push(l),
+        removeListener: (l: (d: unknown) => void) => {
+          listeners = listeners.filter((x) => x !== l);
+        },
+      },
       search(
-        query: { filenameRegex?: string },
-        cb: (items: FakeItem[]) => void,
+        query: { filenameRegex?: string; id?: number },
+        cb: (items: unknown[]) => void,
       ) {
+        if (query.id !== undefined) {
+          const st = states.get(query.id);
+          cb(st === undefined ? [] : [{ id: query.id, ...st }]);
+          return;
+        }
         searchQueries.push(query);
         const re = new RegExp(query.filenameRegex ?? "");
         cb(existing.filter((i) => re.test(i.filename)));
@@ -38,7 +54,25 @@ function installFakeChrome(): void {
           cb(undefined);
           lastError = undefined;
         } else {
-          cb(1);
+          const id = nextId++;
+          if (outcomeTiming === "before-listener") {
+            states.set(id, { state: outcome.state, error: outcome.error });
+          } else {
+            states.set(id, { state: "in_progress" });
+            queueMicrotask(() => {
+              states.set(id, { state: outcome.state, error: outcome.error });
+              for (const l of [...listeners]) {
+                l({
+                  id,
+                  state: { current: outcome.state },
+                  ...(outcome.error
+                    ? { error: { current: outcome.error } }
+                    : {}),
+                });
+              }
+            });
+          }
+          cb(id);
         }
       },
     },
@@ -52,6 +86,11 @@ beforeEach(() => {
   searchQueries = [];
   lastError = undefined;
   failDownloadWith = undefined;
+  outcome = { state: "complete" };
+  outcomeTiming = "after-listener";
+  listeners = [];
+  nextId = 1;
+  states = new Map();
   installFakeChrome();
 });
 
@@ -121,6 +160,88 @@ describe("writeLog", () => {
     failDownloadWith = "Invalid filename";
     await expect(writeLog("orders", "log.jsonl", [entry(1)])).rejects.toThrow(
       /Invalid filename/,
+    );
+  });
+
+  it("resolves only after onChanged reports complete and removes its listener", async () => {
+    await writeLog("orders", "log.jsonl", [entry(1)]);
+    expect(listeners).toHaveLength(0);
+  });
+
+  it("rejects with the download error when the download is interrupted", async () => {
+    outcome = { state: "interrupted", error: "FILE_NO_SPACE" };
+    await expect(writeLog("orders", "log.jsonl", [entry(1)])).rejects.toThrow(
+      /FILE_NO_SPACE/,
+    );
+    expect(listeners).toHaveLength(0);
+  });
+
+  it("handles a download that finished before the listener attached", async () => {
+    outcomeTiming = "before-listener";
+    await writeLog("orders", "log.jsonl", [entry(1)]);
+    outcome = { state: "interrupted", error: "SERVER_FAILED" };
+    await expect(writeLog("orders", "log.jsonl", [entry(1)])).rejects.toThrow(
+      /SERVER_FAILED/,
+    );
+  });
+
+  it("splits into ordered parts named <file>, <base>-part2.jsonl, ... without splitting lines", async () => {
+    const big = (n: number): LogEntry =>
+      ({ seq: n, pad: "x".repeat(600_000) }) as unknown as LogEntry;
+    await writeLog("orders", "log.jsonl", [
+      big(1),
+      big(2),
+      big(3),
+      big(4),
+      big(5),
+    ]);
+    expect(downloads.map((d) => d.filename)).toEqual([
+      "network-logs/orders/log.jsonl",
+      "network-logs/orders/log-part2.jsonl",
+      "network-logs/orders/log-part3.jsonl",
+    ]);
+    const seqs: number[] = [];
+    for (const d of downloads) {
+      const text = decodeDataUrl(d.url);
+      expect(new TextEncoder().encode(text).length).toBeLessThanOrEqual(
+        MAX_PART_BYTES,
+      );
+      for (const line of text.split("\n").filter((l) => l !== "")) {
+        seqs.push(JSON.parse(line).seq);
+      }
+    }
+    expect(seqs).toEqual([1, 2, 3, 4, 5]);
+  });
+
+  it("writes parts sequentially, stopping at the first failed part", async () => {
+    const big = (n: number): LogEntry =>
+      ({ seq: n, pad: "x".repeat(800_000) }) as unknown as LogEntry;
+    outcome = { state: "interrupted", error: "DISK_FULL" };
+    await expect(writeLog("o", "log.jsonl", [big(1), big(2)])).rejects.toThrow(
+      /DISK_FULL/,
+    );
+    expect(downloads).toHaveLength(1);
+  });
+
+  it("rejects a single oversized entry naming its seq and size", async () => {
+    const huge = {
+      seq: 42,
+      pad: "x".repeat(MAX_PART_BYTES),
+    } as unknown as LogEntry;
+    await expect(writeLog("o", "log.jsonl", [huge])).rejects.toThrow(
+      /seq 42 is \d+ bytes/,
+    );
+    expect(downloads).toHaveLength(0);
+  });
+
+  it("measures entries in UTF-8 bytes, not characters", async () => {
+    const wide = (n: number): LogEntry =>
+      ({ seq: n, pad: "€".repeat(300_000) }) as unknown as LogEntry;
+    await writeLog("o", "log.jsonl", [wide(1), wide(2)]);
+    expect(downloads).toHaveLength(2);
+    const tooWide = { seq: 7, pad: "€".repeat(500_000) } as unknown as LogEntry;
+    await expect(writeLog("o", "log.jsonl", [tooWide])).rejects.toThrow(
+      /seq 7 is 15\d{5} bytes/,
     );
   });
 });

@@ -57,5 +57,5 @@ export const config: {
     "otp",
   ],
   capturedResourceTypes: ["XHR", "Fetch", "Document"],
-  maxBodyBytes: 1_000_000,
+  maxBodyBytes: 500_000,
 };
