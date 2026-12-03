@@ -50,12 +50,15 @@ async function withStore<T>(
   }
 }
 
+// The state lives in chrome.storage.local, not .session, so it outlives a
+// browser restart and an extension reload: the next worker start then
+// finds the recording cut off and writes what IndexedDB holds.
 export async function saveState(state: RecordingState): Promise<void> {
-  await chrome.storage.session.set({ [STATE_KEY]: state });
+  await chrome.storage.local.set({ [STATE_KEY]: state });
 }
 
 export async function loadState(): Promise<RecordingState | undefined> {
-  const result = await chrome.storage.session.get(STATE_KEY);
+  const result = await chrome.storage.local.get(STATE_KEY);
   return result[STATE_KEY] as RecordingState | undefined;
 }
 
@@ -73,6 +76,6 @@ export async function readEntries(): Promise<LogEntry[]> {
 }
 
 export async function clearAll(): Promise<void> {
-  await chrome.storage.session.remove(STATE_KEY);
+  await chrome.storage.local.remove(STATE_KEY);
   await withStore("clear", "readwrite", (s) => s.clear());
 }

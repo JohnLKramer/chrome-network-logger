@@ -2,22 +2,28 @@ import "fake-indexeddb/auto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { LogEntry } from "../src/network-log";
 
-function installFakeSession(): void {
-  const data = new Map<string, unknown>();
-  (globalThis as { chrome?: unknown }).chrome = {
-    storage: {
-      session: {
-        async get(key: string) {
-          return data.has(key) ? { [key]: data.get(key) } : {};
-        },
-        async set(items: Record<string, unknown>) {
-          for (const [k, v] of Object.entries(items)) data.set(k, v);
-        },
-        async remove(key: string) {
-          data.delete(key);
-        },
-      },
+function fakeArea(data: Map<string, unknown>) {
+  return {
+    async get(key: string) {
+      return data.has(key) ? { [key]: data.get(key) } : {};
     },
+    async set(items: Record<string, unknown>) {
+      for (const [k, v] of Object.entries(items)) data.set(k, v);
+    },
+    async remove(key: string) {
+      data.delete(key);
+    },
+  };
+}
+
+let localData: Map<string, unknown>;
+let sessionData: Map<string, unknown>;
+
+function installFakeStorage(): void {
+  localData = new Map();
+  sessionData = new Map();
+  (globalThis as { chrome?: unknown }).chrome = {
+    storage: { local: fakeArea(localData), session: fakeArea(sessionData) },
   };
 }
 
@@ -42,7 +48,7 @@ const state = {
 
 describe("store", () => {
   beforeEach(async () => {
-    installFakeSession();
+    installFakeStorage();
     vi.resetModules();
     const store = await import("../src/store");
     await store.clearAll();
@@ -88,5 +94,14 @@ describe("store", () => {
     await store.clearAll();
     expect(await store.loadState()).toBeUndefined();
     expect(await store.readEntries()).toEqual([]);
+  });
+
+  it("keeps the recording state in chrome.storage.local, which survives a browser restart and an extension reload", async () => {
+    const store = await import("../src/store");
+    await store.saveState(state);
+    expect([...localData.values()]).toEqual([state]);
+    expect(sessionData.size).toBe(0);
+    await store.clearAll();
+    expect(localData.size).toBe(0);
   });
 });

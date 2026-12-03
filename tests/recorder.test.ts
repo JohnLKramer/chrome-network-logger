@@ -38,7 +38,7 @@ let downloads: { url: string; filename: string }[];
 let downloadError: string | undefined;
 let responseBody: { body: string; base64Encoded: boolean };
 let lastError: { message: string } | undefined;
-let session: Map<string, unknown>;
+let localStorage: Map<string, unknown>;
 let events: Record<string, FakeEvent>;
 
 function newEvents(): Record<string, FakeEvent> {
@@ -58,15 +58,15 @@ function installFakeChrome(): void {
       },
     },
     storage: {
-      session: {
+      local: {
         async get(key: string) {
-          return session.has(key) ? { [key]: session.get(key) } : {};
+          return localStorage.has(key) ? { [key]: localStorage.get(key) } : {};
         },
         async set(items: Record<string, unknown>) {
-          for (const [k, v] of Object.entries(items)) session.set(k, v);
+          for (const [k, v] of Object.entries(items)) localStorage.set(k, v);
         },
         async remove(key: string) {
-          session.delete(key);
+          localStorage.delete(key);
         },
       },
     },
@@ -162,7 +162,7 @@ async function load(): Promise<{ recorder: Recorder; store: Store }> {
 }
 
 // A worker restart loses module state and every registered listener but
-// keeps chrome.storage.session, IndexedDB and the debugger attachment.
+// keeps chrome.storage.local, IndexedDB and the debugger attachment.
 async function simulateWorkerRestart(): Promise<{
   recorder: Recorder;
   store: Store;
@@ -260,7 +260,7 @@ beforeEach(async () => {
   downloadError = undefined;
   responseBody = { body: '{"ok":true}', base64Encoded: false };
   lastError = undefined;
-  session = new Map();
+  localStorage = new Map();
   events = newEvents();
   installFakeChrome();
   vi.resetModules();
@@ -891,6 +891,26 @@ describe("resumeIfRecording", () => {
     expect(console.error).toHaveBeenCalledWith(
       expect.stringMatching(/detach.*tab 1/i),
     );
+  });
+
+  it("after a browser restart or extension reload, writes the partial file of the recording that was cut off", async () => {
+    const stops: unknown[] = [];
+    recorder.registerListeners();
+    await recorder.startRecording(TAB);
+    requestSent("r1", "https://app.example.com/api/1");
+    requestDone("r1");
+    await persistedCount(store, 1);
+    // The tab is still there (restored, or the extension reloaded) but
+    // nothing is attached to it any more.
+    attached.delete(TAB);
+
+    ({ recorder, store } = await simulateWorkerRestart());
+    recorder.registerListeners((event) => stops.push(event));
+    await recorder.resumeIfRecording();
+
+    expect(stops).toEqual([expect.objectContaining({ reason: "detached" })]);
+    expect(writtenLines().map((e) => e.seq)).toEqual([0]);
+    expect(await store.loadState()).toBeUndefined();
   });
 
   it("registering listeners and resuming twice does not double-register", async () => {

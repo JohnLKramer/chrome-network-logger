@@ -269,8 +269,8 @@ export async function startRecording(tabId: number): Promise<void> {
     const startedAtMs = Date.now();
     const { title, fileName } = namesFor(tab, tabId, startedAtMs);
     const folder = await resolveSessionFolder(title);
-    // IndexedDB outlives the browser session, so a crashed recording can
-    // leave entries behind that must not leak into this log.
+    // Entries without a saved state (a crash between clearing the state
+    // and the entries, say) must not leak into this log.
     await clearAll();
     const state: RecordingState = { tabId, startedAtMs, folder, fileName };
     // Set before Network.enable so the first events are not dropped.
