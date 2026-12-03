@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "esbuild src/background.ts --bundle --format=iife --platform=browser --target=chrome120 --outfile=dist/background.js && cp manifest.json dist/manifest.json",
+    "build": "esbuild src/background.ts --bundle --format=iife --platform=browser --target=chrome120 --outfile=dist/background.js && cp manifest.json dist/manifest.json && rm -rf dist/icons && cp -R icons dist/icons",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "format": "prettier --write ."
