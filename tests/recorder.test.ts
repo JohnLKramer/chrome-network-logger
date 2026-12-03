@@ -705,6 +705,95 @@ describe("resumeIfRecording", () => {
     expect(await store.loadState()).toBeUndefined();
   });
 
+  it("a user stop issued before the resume finishes waits for it, detaches and leaves the recorder able to start again", async () => {
+    recorder.registerListeners();
+    await recorder.startRecording(TAB);
+    requestSent("before", "https://app.example.com/api/before");
+    requestDone("before");
+    await persistedCount(store, 1);
+
+    ({ recorder, store } = await simulateWorkerRestart());
+    recorder.registerListeners();
+    // The toolbar click that woke the worker runs while the resume is
+    // still loading state; nothing awaits the resume first.
+    const resuming = recorder.resumeIfRecording();
+    expect(await recorder.isRecording()).toBe(true);
+    const result = await recorder.stopRecording("user");
+    await resuming;
+
+    expect(result).toMatchObject({ written: true, entryCount: 1 });
+    expect(detaches).toEqual([TAB]);
+    expect(attached.size).toBe(0);
+    expect(await recorder.isRecording()).toBe(false);
+    requestSent("late", "https://app.example.com/api/late");
+    expect(await store.readEntries()).toEqual([]);
+    await expect(recorder.startRecording(TAB)).resolves.toBeUndefined();
+  });
+
+  it("a user stop issued while the resume finds a dead recording writes the file once and reports no second stop", async () => {
+    const stops: unknown[] = [];
+    recorder.registerListeners();
+    await recorder.startRecording(TAB);
+    requestSent("r1", "https://app.example.com/api/1");
+    requestDone("r1");
+    await persistedCount(store, 1);
+    tabs.delete(TAB);
+    attached.delete(TAB);
+
+    ({ recorder, store } = await simulateWorkerRestart());
+    recorder.registerListeners((event) => stops.push(event));
+    const resuming = recorder.resumeIfRecording();
+    const result = await recorder.stopRecording("user");
+    await resuming;
+
+    expect(result).toMatchObject({ written: true, entryCount: 1 });
+    expect(downloads).toHaveLength(1);
+    expect(stops).toEqual([]);
+    expect(await store.loadState()).toBeUndefined();
+  });
+
+  it("a user stop after a failed resume still detaches the debugger it finds attached", async () => {
+    recorder.registerListeners();
+    await recorder.startRecording(TAB);
+    requestSent("r1", "https://app.example.com/api/1");
+    requestDone("r1");
+    await persistedCount(store, 1);
+
+    ({ recorder, store } = await simulateWorkerRestart());
+    const fakeDebugger = (globalThis as any).chrome.debugger;
+    const getTargets = fakeDebugger.getTargets;
+    fakeDebugger.getTargets = async () => {
+      fakeDebugger.getTargets = getTargets;
+      throw new Error("getTargets unavailable");
+    };
+    recorder.registerListeners();
+    await expect(recorder.resumeIfRecording()).rejects.toThrow(
+      /getTargets unavailable/,
+    );
+
+    const result = await recorder.stopRecording("user");
+    expect(result).toMatchObject({ written: true, entryCount: 1 });
+    expect(detaches).toEqual([TAB]);
+    expect(attached.size).toBe(0);
+  });
+
+  it("a detach that throws during a user stop is logged and the log is still written", async () => {
+    recorder.registerListeners();
+    await recorder.startRecording(TAB);
+    requestSent("r1", "https://app.example.com/api/1");
+    requestDone("r1");
+    // The tab closed at the same moment as the click.
+    attached.delete(TAB);
+
+    const result = await recorder.stopRecording("user");
+
+    expect(result).toMatchObject({ written: true, entryCount: 1 });
+    expect(downloads).toHaveLength(1);
+    expect(console.error).toHaveBeenCalledWith(
+      expect.stringMatching(/detach.*tab 1/i),
+    );
+  });
+
   it("registering listeners and resuming twice does not double-register", async () => {
     recorder.registerListeners();
     recorder.registerListeners();
@@ -718,5 +807,56 @@ describe("resumeIfRecording", () => {
     expect(events.onEvent.listeners).toHaveLength(1);
     expect(events.onDetach.listeners).toHaveLength(1);
     expect(events.onRemoved.listeners).toHaveLength(1);
+  });
+});
+
+describe("toggle", () => {
+  type Toggle = typeof import("../src/toggle");
+
+  function fakeUi() {
+    const calls: string[] = [];
+    return {
+      calls,
+      ui: {
+        showRecording: () => calls.push("recording"),
+        showStopped: (result: { entryCount: number }) =>
+          calls.push(`stopped ${result.entryCount}`),
+        showFailure: (what: string, error: unknown) =>
+          calls.push(`failure ${what}: ${String(error)}`),
+      },
+    };
+  }
+
+  it("a click that wakes the worker mid-recording stops it even though the resume is still running", async () => {
+    recorder.registerListeners();
+    await recorder.startRecording(TAB);
+    requestSent("r1", "https://app.example.com/api/1");
+    requestDone("r1");
+    await persistedCount(store, 1);
+
+    ({ recorder, store } = await simulateWorkerRestart());
+    const { toggle } = (await import("../src/toggle")) as Toggle;
+    const { calls, ui } = fakeUi();
+    recorder.registerListeners();
+    const resuming = recorder.resumeIfRecording();
+    await toggle({ id: TAB } as chrome.tabs.Tab, ui);
+    await resuming;
+
+    expect(calls).toEqual(["stopped 1"]);
+    expect(detaches).toEqual([TAB]);
+
+    await toggle({ id: TAB } as chrome.tabs.Tab, ui);
+    expect(calls).toEqual(["stopped 1", "recording"]);
+  });
+
+  it("a click on another tab while recording stops the recording", async () => {
+    const { toggle } = (await import("../src/toggle")) as Toggle;
+    const { calls, ui } = fakeUi();
+    tabs.set(2, { id: 2, url: "https://other.example.com/", title: "Other" });
+    await toggle({ id: TAB } as chrome.tabs.Tab, ui);
+    await toggle({ id: 2 } as chrome.tabs.Tab, ui);
+
+    expect(calls).toEqual(["recording", "stopped 0"]);
+    expect(detaches).toEqual([TAB]);
   });
 });

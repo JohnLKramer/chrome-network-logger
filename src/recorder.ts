@@ -38,7 +38,7 @@ type Active = {
 let active: Active | undefined;
 let starting = false;
 let stopping: Promise<StopResult> | undefined;
-let resuming: Promise<void> | undefined;
+let resuming: Promise<StopReason | undefined> | undefined;
 let listenersRegistered = false;
 let onAutoStop: (event: AutoStopEvent) => void = () => {};
 
@@ -262,28 +262,55 @@ export async function startRecording(tabId: number): Promise<void> {
   }
 }
 
-async function finishAndWrite(
-  reason: StopReason,
-  current: Active | undefined,
-): Promise<StopResult> {
+// Logged, not thrown: a detach failing on a user stop (the tab closed at
+// the same moment, say) must not stop the captured log being written.
+async function detachForUserStop(tabId: number): Promise<void> {
+  try {
+    await chrome.debugger.detach({ tabId });
+  } catch (error: unknown) {
+    console.error(
+      `[network-logger] detach on user stop failed on tab ${tabId}: ${message(error)}`,
+    );
+  }
+}
+
+// Without an in-memory recording (a failed resume, or a retry after a
+// failed write) the debugger may still be attached; detach it if so.
+async function detachIfAttached(tabId: number): Promise<void> {
+  const target = (await chrome.debugger.getTargets()).find(
+    (t) => t.tabId === tabId,
+  );
+  if (target?.attached === true) await detachForUserStop(tabId);
+}
+
+async function flushActive(reason: StopReason, current: Active): Promise<void> {
+  try {
+    // Pending body fetches need the debugger, so detach afterwards.
+    await current.log.finish();
+    await Promise.all([...current.appends]);
+    if (current.appendErrors.length > 0) {
+      throw new Error(
+        `${current.appendErrors.length} log entries could not be saved: ${message(current.appendErrors[0])}`,
+      );
+    }
+  } finally {
+    // For tab-closed and detached, Chrome has already ended the session.
+    if (reason === "user") await detachForUserStop(current.state.tabId);
+  }
+}
+
+async function finishAndWrite(reason: StopReason): Promise<StopResult> {
+  // A resume still loading state would otherwise set up the recording
+  // after this stop and leave the debugger attached. Its failure is
+  // reported by whoever called resumeIfRecording; stopping goes on from
+  // the persisted state either way.
+  if (resuming !== undefined) await resuming.catch(() => undefined);
+  const current = active;
+  active = undefined;
   const state = current?.state ?? (await loadState());
   if (state === undefined) throw new Error("No recording in progress");
-  if (current !== undefined) {
-    try {
-      // Pending body fetches need the debugger, so detach afterwards.
-      await current.log.finish();
-      await Promise.all([...current.appends]);
-      if (current.appendErrors.length > 0) {
-        throw new Error(
-          `${current.appendErrors.length} log entries could not be saved: ${message(current.appendErrors[0])}`,
-        );
-      }
-    } finally {
-      // For tab-closed and detached, Chrome has already ended the session.
-      if (reason === "user")
-        await chrome.debugger.detach({ tabId: state.tabId });
-    }
-  }
+  if (current !== undefined) await flushActive(reason, current);
+  else if (reason === "user") await detachIfAttached(state.tabId);
   const entries = await readEntries();
   const result: StopResult = {
     reason,
@@ -301,9 +328,7 @@ async function finishAndWrite(
 
 export function stopRecording(reason: StopReason): Promise<StopResult> {
   if (stopping !== undefined) return stopping;
-  const current = active;
-  active = undefined;
-  stopping = finishAndWrite(reason, current)
+  stopping = finishAndWrite(reason)
     .catch((error: unknown) => {
       console.error(
         `[network-logger] stopping the recording (${reason}) failed: ${message(error)}`,
@@ -317,21 +342,27 @@ export function stopRecording(reason: StopReason): Promise<StopResult> {
 }
 
 export async function isRecording(): Promise<boolean> {
+  // The resume's failure is reported by whoever called resumeIfRecording.
+  if (resuming !== undefined) await resuming.catch(() => undefined);
   return (await loadState()) !== undefined;
 }
 
-async function resume(): Promise<void> {
-  if (active !== undefined) return;
+// Returns the reason to auto-stop when the persisted recording is dead.
+// The stop itself runs after `resuming` settles, because stopRecording
+// waits for the resume.
+async function resume(): Promise<StopReason | undefined> {
+  // A stop already under way owns the recording; setting `active` now
+  // would bring it back to life after that stop cleared it.
+  if (active !== undefined || stopping !== undefined) return undefined;
   const state = await loadState();
-  if (state === undefined) return;
+  if (state === undefined) return undefined;
   const target = (await chrome.debugger.getTargets()).find(
     (t) => t.tabId === state.tabId,
   );
   if (target === undefined || !target.attached) {
     // The tab closed or the debugger went away while the worker was not
     // running: write what was captured.
-    await autoStop(target === undefined ? "tab-closed" : "detached");
-    return;
+    return target === undefined ? "tab-closed" : "detached";
   }
   const entries = await readEntries();
   // Use the highest seq, not the count: requests in flight when the worker
@@ -339,15 +370,21 @@ async function resume(): Promise<void> {
   const startSeq =
     entries.length === 0 ? 0 : entries[entries.length - 1].seq + 1;
   active = newActive(state, startSeq);
+  return undefined;
 }
 
 // Call at service worker start. Picks up a recording persisted by an
 // earlier worker instance; a no-op when nothing was recording.
-export function resumeIfRecording(): Promise<void> {
+export async function resumeIfRecording(): Promise<void> {
   registerListeners();
-  if (resuming !== undefined) return resuming;
-  resuming = resume().finally(() => {
-    resuming = undefined;
-  });
-  return resuming;
+  if (resuming === undefined) {
+    resuming = resume().finally(() => {
+      resuming = undefined;
+    });
+  }
+  const deadReason = await resuming;
+  // A stop requested meanwhile (a user click) already writes the file.
+  if (deadReason !== undefined && stopping === undefined) {
+    await autoStop(deadReason);
+  }
 }

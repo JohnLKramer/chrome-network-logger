@@ -3,10 +3,10 @@ import {
   isRecording,
   registerListeners,
   resumeIfRecording,
-  startRecording,
-  stopRecording,
   type AutoStopEvent,
+  type StopResult,
 } from "./recorder";
+import { toggle, type ToggleUi } from "./toggle";
 
 const NOTIFICATION_ICON = "icons/icon-128.png";
 
@@ -44,36 +44,19 @@ function onAutoStop(event: AutoStopEvent): void {
     showFailure("could not save the log", event.error);
     return;
   }
-  clearBadge();
-  notify("Network Logger stopped", stoppedMessage(event.result));
+  showStopped(event.result);
 }
 
-async function toggle(tab: chrome.tabs.Tab): Promise<void> {
-  if (await isRecording()) {
-    try {
-      const result = await stopRecording("user");
-      clearBadge();
-      notify("Network Logger stopped", stoppedMessage(result));
-    } catch (error: unknown) {
-      showFailure("could not save the log", error);
-    }
-    return;
-  }
-  if (tab.id === undefined) {
-    showFailure("could not start", new Error("The clicked tab has no id"));
-    return;
-  }
-  try {
-    await startRecording(tab.id);
-    showRecording();
-  } catch (error: unknown) {
-    showFailure("could not start", error);
-  }
+function showStopped(result: StopResult): void {
+  clearBadge();
+  notify("Network Logger stopped", stoppedMessage(result));
 }
+
+const ui: ToggleUi = { showRecording, showStopped, showFailure };
 
 // Top level, so the listeners exist whenever Chrome wakes the worker.
 registerListeners(onAutoStop);
-chrome.action.onClicked.addListener((tab) => void toggle(tab));
+chrome.action.onClicked.addListener((tab) => void toggle(tab, ui));
 
 resumeIfRecording()
   .then(async () => {
