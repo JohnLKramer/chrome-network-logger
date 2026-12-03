@@ -104,6 +104,9 @@ function installFakeChrome(): void {
         if (method === "Network.getResponseBody") {
           return responseBody;
         }
+        if (method === "Network.getRequestPostData") {
+          return { postData: "big body" };
+        }
         return {};
       },
       async getTargets() {
@@ -282,7 +285,11 @@ describe("startRecording", () => {
       method: "attach@1.3",
       params: undefined,
     });
-    expect(commandsNamed("Network.enable")[0].target).toEqual({ tabId: TAB });
+    expect(commandsNamed("Network.enable")[0]).toEqual({
+      target: { tabId: TAB },
+      method: "Network.enable",
+      params: { maxPostDataSize: 500_000 },
+    });
     expect(commandsNamed("Target.setAutoAttach")).toEqual([
       {
         target: { tabId: TAB },
@@ -507,6 +514,59 @@ describe("stopRecording", () => {
     ]);
     expect(lines[0].resBody).toMatch(/^\[truncated, original \d+ bytes\]$/);
     expect(await store.loadState()).toBeUndefined();
+  });
+
+  it("writes Cookie and Set-Cookie from ExtraInfo events redacted and never their raw cookie fields", async () => {
+    recorder.registerListeners();
+    await recorder.startRecording(TAB);
+    requestSent("r1", "https://app.example.com/api/1");
+    cdp("Network.requestWillBeSentExtraInfo", {
+      requestId: "r1",
+      headers: { cookie: "sid=RAW_COOKIE" },
+      associatedCookies: [{ cookie: { name: "sid", value: "RAW_COOKIE" } }],
+    });
+    cdp("Network.responseReceivedExtraInfo", {
+      requestId: "r1",
+      headers: { "set-cookie": "sid=RAW_SET_COOKIE" },
+      headersText: "Set-Cookie: sid=RAW_SET_COOKIE",
+      blockedCookies: [{ cookieLine: "x=RAW_BLOCKED" }],
+    });
+    requestDone("r1");
+    await recorder.stopRecording("user");
+
+    const [line] = writtenLines();
+    expect(line.reqHeaders.cookie).toBe("[REDACTED]");
+    expect(line.resHeaders!["set-cookie"]).toBe("[REDACTED]");
+    expect(JSON.stringify(writtenLines())).not.toMatch(/RAW_/);
+  });
+
+  it("fetches a request body that did not come inline with getRequestPostData", async () => {
+    recorder.registerListeners();
+    await recorder.startRecording(TAB);
+    cdp("Network.requestWillBeSent", {
+      requestId: "post",
+      timestamp: 10,
+      wallTime: Date.now() / 1000,
+      type: "Fetch",
+      initiator: { type: "script" },
+      request: {
+        method: "POST",
+        url: "https://app.example.com/api/upload",
+        headers: { "Content-Type": "text/plain" },
+        hasPostData: true,
+      },
+    });
+    requestDone("post");
+    await recorder.stopRecording("user");
+
+    expect(commandsNamed("Network.getRequestPostData")).toEqual([
+      {
+        target: { tabId: TAB },
+        method: "Network.getRequestPostData",
+        params: { requestId: "post" },
+      },
+    ]);
+    expect(writtenLines()[0].reqBody).toBe("big body");
   });
 
   it("rejects when no recording is in progress", async () => {

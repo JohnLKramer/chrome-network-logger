@@ -15,7 +15,12 @@ function setup(
   const entries: LogEntry[] = [];
   const log = new NetworkLog(
     START_MS,
-    fetchBody,
+    {
+      responseBody: fetchBody,
+      postData: async () => {
+        throw new Error("no post data in this test");
+      },
+    },
     (entry) => entries.push(entry),
     startSeq,
   );

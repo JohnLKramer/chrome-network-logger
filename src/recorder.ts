@@ -1,3 +1,4 @@
+import { config } from "./config";
 import { logFileName } from "./naming";
 import { NetworkLog, type LogEntry } from "./network-log";
 import { redactUrl } from "./redact";
@@ -28,6 +29,9 @@ export type AutoStopEvent =
   | { reason: StopReason; error: unknown; result?: undefined };
 
 const PROTOCOL_VERSION = "1.3";
+
+// Bodies up to the cap come inline; larger ones are fetched on demand.
+const NETWORK_ENABLE = { maxPostDataSize: config.maxBodyBytes };
 
 type Active = {
   state: RecordingState;
@@ -81,6 +85,24 @@ async function fetchBody(
   return result as { body: string; base64Encoded: boolean };
 }
 
+async function fetchPostData(
+  tabId: number,
+  requestId: string,
+  sessionId?: string,
+): Promise<{ postData: string; base64Encoded?: boolean }> {
+  const result = await sendCommand(
+    { tabId, ...(sessionId !== undefined && { sessionId }) },
+    "Network.getRequestPostData",
+    { requestId },
+  );
+  if (result === undefined) {
+    throw new Error(
+      `Network.getRequestPostData returned nothing for ${requestId}`,
+    );
+  }
+  return result as { postData: string; base64Encoded?: boolean };
+}
+
 function newActive(state: RecordingState, startSeq: number): Active {
   const appends = new Set<Promise<void>>();
   const appendErrors: unknown[] = [];
@@ -97,7 +119,12 @@ function newActive(state: RecordingState, startSeq: number): Active {
   };
   const log = new NetworkLog(
     state.startedAtMs,
-    (requestId, sessionId) => fetchBody(state.tabId, requestId, sessionId),
+    {
+      responseBody: (requestId, sessionId) =>
+        fetchBody(state.tabId, requestId, sessionId),
+      postData: (requestId, sessionId) =>
+        fetchPostData(state.tabId, requestId, sessionId),
+    },
     onEntry,
     startSeq,
   );
@@ -209,7 +236,7 @@ async function attachAndEnable(tabId: number): Promise<void> {
     );
   }
   try {
-    await sendCommand({ tabId }, "Network.enable");
+    await sendCommand({ tabId }, "Network.enable", NETWORK_ENABLE);
     await sendCommand({ tabId }, "Target.setAutoAttach", {
       autoAttach: true,
       waitForDebuggerOnStart: false,
