@@ -164,3 +164,27 @@ describe("redactUrl fragment and separators", () => {
     );
   });
 });
+
+describe("credential carriers", () => {
+  it.each([
+    ["SAMLResponse", "samlresponse"],
+    ["SAMLart", "samlart"],
+    ["client_assertion", "assertion"],
+    ["X-Amz-Credential", "credential"],
+    ["passcode", "passcode"],
+  ])("treats the field %s as sensitive (%s)", (name) => {
+    expect(isSensitiveField(name)).toBe(true);
+    expect(redactUrl(`https://a.com/x?${name}=abc&q=1`)).toBe(
+      `https://a.com/x?${name}=[REDACTED]&q=1`,
+    );
+  });
+
+  it.each(["X-Session-Id", "session", "X-Auth-User", "x-auth"])(
+    "redacts the header %s",
+    (name) => {
+      expect(redactHeaders({ [name]: "abc" })).toEqual({
+        [name]: "[REDACTED]",
+      });
+    },
+  );
+});

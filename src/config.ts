@@ -22,6 +22,8 @@ export const config: {
     /api-?key/i,
     /token/i,
     /secret/i,
+    /session/i,
+    /^x-auth/i,
   ],
   // Header values that hold URLs; these also get query/fragment redaction.
   urlHeaderNames: ["referer", "location", "origin", "content-location"],
@@ -35,6 +37,9 @@ export const config: {
     "secret",
     "apikey",
     "jwt",
+    "assertion",
+    "credential",
+    "passcode",
   ],
   // ...or equals any of these exactly.
   sensitiveFieldNames: [
@@ -55,6 +60,8 @@ export const config: {
     "authorization",
     "refresh",
     "otp",
+    "samlresponse",
+    "samlart",
   ],
   capturedResourceTypes: ["XHR", "Fetch", "Document"],
   maxBodyBytes: 500_000,
