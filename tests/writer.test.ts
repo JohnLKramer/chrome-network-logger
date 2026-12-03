@@ -223,7 +223,44 @@ describe("writeLog", () => {
     expect(downloads).toHaveLength(1);
   });
 
-  it("rejects a single oversized entry naming its seq and size", async () => {
+  it("replaces the bodies of an oversized entry with a truncation marker so the log is still written", async () => {
+    const huge = {
+      seq: 42,
+      url: "https://example.com/big",
+      reqBody: "€".repeat(200_000),
+      resBody: { text: "\u0001".repeat(300_000) },
+    } as unknown as LogEntry;
+    await writeLog("o", "log.jsonl", [entry(1), huge, entry(3)]);
+
+    expect(downloads).toHaveLength(1);
+    const text = decodeDataUrl(downloads[0].url);
+    expect(new TextEncoder().encode(text).length).toBeLessThanOrEqual(
+      MAX_PART_BYTES,
+    );
+    const lines = text
+      .split("\n")
+      .filter((l) => l !== "")
+      .map((l) => JSON.parse(l));
+    expect(lines.map((l) => l.n ?? l.seq)).toEqual([1, 42, 3]);
+    expect(lines[1].url).toBe("https://example.com/big");
+    expect(lines[1].resBody).toBe("[truncated, original 1800011 bytes]");
+    // The request body alone fits once the response body is replaced.
+    expect(lines[1].reqBody).toBe("€".repeat(200_000));
+  });
+
+  it("replaces both bodies when replacing the larger one is not enough", async () => {
+    const huge = {
+      seq: 43,
+      reqBody: "x".repeat(1_400_000),
+      resBody: "y".repeat(1_400_000),
+    } as unknown as LogEntry;
+    await writeLog("o", "log.jsonl", [huge]);
+    const line = JSON.parse(decodeDataUrl(downloads[0].url));
+    expect(line.reqBody).toBe("[truncated, original 1400002 bytes]");
+    expect(line.resBody).toBe("[truncated, original 1400002 bytes]");
+  });
+
+  it("rejects an entry that is oversized without its bodies, naming its seq and size", async () => {
     const huge = {
       seq: 42,
       pad: "x".repeat(MAX_PART_BYTES),
@@ -232,6 +269,22 @@ describe("writeLog", () => {
       /seq 42 is \d+ bytes/,
     );
     expect(downloads).toHaveLength(0);
+  });
+
+  it("names the parts already written when a later part fails", async () => {
+    const big = (n: number): LogEntry =>
+      ({ seq: n, pad: "x".repeat(800_000) }) as unknown as LogEntry;
+    const fakeDownloads = (globalThis as any).chrome.downloads;
+    const download = fakeDownloads.download;
+    fakeDownloads.download = (options: DownloadOptions, cb: () => void) => {
+      if (downloads.length === 1) failDownloadWith = "FILE_FAILED";
+      download(options, cb);
+    };
+    await expect(
+      writeLog("o", "log.jsonl", [big(1), big(2), big(3)]),
+    ).rejects.toThrow(
+      /part 2 of 3.*FILE_FAILED.*already written: network-logs\/o\/log\.jsonl/,
+    );
   });
 
   it("measures entries in UTF-8 bytes, not characters", async () => {

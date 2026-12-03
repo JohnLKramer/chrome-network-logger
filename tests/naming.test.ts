@@ -39,4 +39,24 @@ describe("logFileName", () => {
       ),
     ).toBe("2026-12-03T14-05-session-app-example-com.jsonl");
   });
+
+  it("keeps only lowercase letters, digits and dashes from the hostname", () => {
+    const at = new Date(2026, 11, 3, 14, 5, 30);
+    expect(logFileName(at, "http://[::1]:8080/x")).toBe(
+      "2026-12-03T14-05-session-1.jsonl",
+    );
+    expect(logFileName(at, "http://[2001:db8::7]/")).toBe(
+      "2026-12-03T14-05-session-2001-db8-7.jsonl",
+    );
+  });
+
+  it('uses "local" when the URL has no hostname', () => {
+    const at = new Date(2026, 11, 3, 14, 5, 30);
+    expect(logFileName(at, "about:blank")).toBe(
+      "2026-12-03T14-05-session-local.jsonl",
+    );
+    expect(logFileName(at, "file:///Users/me/page.html")).toBe(
+      "2026-12-03T14-05-session-local.jsonl",
+    );
+  });
 });

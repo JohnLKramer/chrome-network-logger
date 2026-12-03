@@ -47,8 +47,20 @@ function errorMessage(error: unknown): string {
   return String(error);
 }
 
+const encoder = new TextEncoder();
+
 function byteLength(text: string): number {
-  return new TextEncoder().encode(text).length;
+  return encoder.encode(text).length;
+}
+
+// Cuts to at most maxBytes of UTF-8 without splitting a character.
+function truncateUtf8(text: string, maxBytes: number): string {
+  const bytes = encoder.encode(text);
+  if (bytes.length <= maxBytes) return text;
+  let end = maxBytes;
+  // Back up over continuation bytes (10xxxxxx) to a character start.
+  while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
+  return new TextDecoder().decode(bytes.subarray(0, end));
 }
 
 // Redacts the complete body first so truncation can never expose a
@@ -62,7 +74,7 @@ function buildBody(
   if (originalBytes <= config.maxBodyBytes) return redacted;
   const serialized =
     typeof redacted === "string" ? redacted : JSON.stringify(redacted);
-  return `${serialized.slice(0, config.maxBodyBytes)}...[truncated, original ${originalBytes} bytes]`;
+  return `${truncateUtf8(serialized, config.maxBodyBytes)}...[truncated, original ${originalBytes} bytes]`;
 }
 
 function decodeBase64(body: string): Uint8Array {

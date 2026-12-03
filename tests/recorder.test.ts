@@ -36,6 +36,7 @@ let commands: Command[];
 let detaches: number[];
 let downloads: { url: string; filename: string }[];
 let downloadError: string | undefined;
+let responseBody: { body: string; base64Encoded: boolean };
 let lastError: { message: string } | undefined;
 let session: Map<string, unknown>;
 let events: Record<string, FakeEvent>;
@@ -101,7 +102,7 @@ function installFakeChrome(): void {
       ) {
         commands.push({ target, method, params });
         if (method === "Network.getResponseBody") {
-          return { body: '{"ok":true}', base64Encoded: false };
+          return responseBody;
         }
         return {};
       },
@@ -254,6 +255,7 @@ beforeEach(async () => {
   detaches = [];
   downloads = [];
   downloadError = undefined;
+  responseBody = { body: '{"ok":true}', base64Encoded: false };
   lastError = undefined;
   session = new Map();
   events = newEvents();
@@ -341,6 +343,20 @@ describe("startRecording", () => {
     await expect(recorder.startRecording(TAB)).rejects.toThrow(/tab 1.*URL/i);
     expect(commands).toEqual([]);
     expect(await store.loadState()).toBeUndefined();
+  });
+
+  it("redacts an unparsable tab URL in the start error", async () => {
+    recorder.registerListeners();
+    tabs.set(TAB, {
+      id: TAB,
+      url: "weird url?access_token=s3cr3t",
+      title: "Weird",
+    });
+
+    const error = await recorder.startRecording(TAB).catch((e: unknown) => e);
+    expect(String(error)).toMatch(/access_token=\[REDACTED\]/);
+    expect(String(error)).not.toContain("s3cr3t");
+    expect(String((console.error as any).mock.calls)).not.toContain("s3cr3t");
   });
 
   it("rejects before attaching when the tab title is not available", async () => {
@@ -468,6 +484,29 @@ describe("stopRecording", () => {
     expect(writtenLines().map((e) => e.seq)).toEqual([0]);
     expect(await store.loadState()).toBeUndefined();
     expect(await store.readEntries()).toEqual([]);
+  });
+
+  it("still writes the file when one entry is too big for a part file, replacing its body with a truncation marker", async () => {
+    recorder.registerListeners();
+    await recorder.startRecording(TAB);
+    // Raw control characters keep it under the body cap, but JSON
+    // escaping turns each one into six bytes in the file.
+    responseBody = { body: "\u0001".repeat(400_000), base64Encoded: false };
+    requestSent("big", "https://app.example.com/api/big");
+    requestDone("big");
+    requestSent("small", "https://app.example.com/api/small");
+
+    const result = await recorder.stopRecording("user");
+
+    expect(result).toMatchObject({ written: true, entryCount: 2 });
+    expect(downloads).toHaveLength(1);
+    const lines = writtenLines();
+    expect(lines.map((e) => e.url)).toEqual([
+      "https://app.example.com/api/big",
+      "https://app.example.com/api/small",
+    ]);
+    expect(lines[0].resBody).toMatch(/^\[truncated, original \d+ bytes\]$/);
+    expect(await store.loadState()).toBeUndefined();
   });
 
   it("rejects when no recording is in progress", async () => {

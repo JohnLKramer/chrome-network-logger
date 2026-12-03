@@ -1,5 +1,6 @@
 import { logFileName } from "./naming";
 import { NetworkLog, type LogEntry } from "./network-log";
+import { redactUrl } from "./redact";
 import {
   appendEntry,
   clearAll,
@@ -194,7 +195,7 @@ function namesFor(
     };
   } catch (error: unknown) {
     throw new Error(
-      `Cannot start recording tab ${tabId}: its URL "${tab.url}" cannot be parsed (${message(error)})`,
+      `Cannot start recording tab ${tabId}: its URL "${redactUrl(tab.url)}" cannot be parsed (${message(error)})`,
     );
   }
 }

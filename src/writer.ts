@@ -65,18 +65,41 @@ function partFileName(fileName: string, part: number): string {
   return `${base}-part${part}.jsonl`;
 }
 
+function byteLength(text: string): number {
+  return encoder.encode(text).length;
+}
+
+const BODY_FIELDS = ["reqBody", "resBody"] as const;
+
+// One entry must never block the whole log, so an entry too big for a
+// part file has its bodies replaced by a marker, largest first.
+function fitLine(entry: LogEntry): string {
+  let line = `${JSON.stringify(entry)}\n`;
+  if (byteLength(line) <= MAX_PART_BYTES) return line;
+  const bodies = BODY_FIELDS.filter((field) => entry[field] !== undefined)
+    .map((field) => ({
+      field,
+      bytes: byteLength(JSON.stringify(entry[field])),
+    }))
+    .sort((a, b) => b.bytes - a.bytes);
+  const fitted: LogEntry = { ...entry };
+  for (const { field, bytes } of bodies) {
+    fitted[field] = `[truncated, original ${bytes} bytes]`;
+    line = `${JSON.stringify(fitted)}\n`;
+    if (byteLength(line) <= MAX_PART_BYTES) return line;
+  }
+  throw new Error(
+    `Log entry seq ${entry.seq} is ${byteLength(line)} bytes as JSONL even without its bodies, over the ${MAX_PART_BYTES} byte limit for one download file`,
+  );
+}
+
 function splitIntoParts(entries: LogEntry[]): string[] {
   const parts: string[] = [];
   let current = "";
   let currentBytes = 0;
   for (const entry of entries) {
-    const line = `${JSON.stringify(entry)}\n`;
-    const lineBytes = encoder.encode(line).length;
-    if (lineBytes > MAX_PART_BYTES) {
-      throw new Error(
-        `Log entry seq ${entry.seq} is ${lineBytes} bytes as JSONL, over the ${MAX_PART_BYTES} byte limit for one download file`,
-      );
-    }
+    const line = fitLine(entry);
+    const lineBytes = byteLength(line);
     if (currentBytes + lineBytes > MAX_PART_BYTES) {
       parts.push(current);
       current = "";
@@ -169,9 +192,19 @@ export async function writeLog(
   entries: LogEntry[],
 ): Promise<void> {
   const parts = splitIntoParts(entries);
+  const written: string[] = [];
   for (const [index, jsonl] of parts.entries()) {
     const url = `data:application/x-ndjson;base64,${toBase64Utf8(jsonl)}`;
     const filename = `${ROOT_FOLDER}/${folder}/${partFileName(fileName, index + 1)}`;
-    await startDownload(url, filename);
+    try {
+      await startDownload(url, filename);
+    } catch (error: unknown) {
+      if (written.length === 0) throw error;
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new Error(
+        `Writing part ${index + 1} of ${parts.length} failed: ${reason}; already written: ${written.join(", ")}`,
+      );
+    }
+    written.push(filename);
   }
 }

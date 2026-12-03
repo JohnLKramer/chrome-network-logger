@@ -259,6 +259,35 @@ describe("NetworkLog", () => {
     );
   });
 
+  it("caps bodies in UTF-8 bytes, so multi-byte text is cut to at most maxBodyBytes", async () => {
+    const big = "漢".repeat(200_000);
+    const { log, entries } = setup(async () => ({
+      body: big,
+      base64Encoded: false,
+    }));
+    log.handle("Network.requestWillBeSent", willBeSent("1"));
+    log.handle(
+      "Network.responseReceived",
+      responseReceived("1", {
+        response: {
+          status: 200,
+          headers: { "Content-Type": "text/plain" },
+          mimeType: "text/plain",
+        },
+      }),
+    );
+    log.handle("Network.loadingFinished", finished("1"));
+    await log.finish();
+    const body = entries[0]!.resBody as string;
+    const marker = "...[truncated, original 600000 bytes]";
+    expect(body.endsWith(marker)).toBe(true);
+    const kept = body.slice(0, -marker.length);
+    expect(new TextEncoder().encode(kept).length).toBeLessThanOrEqual(
+      config.maxBodyBytes,
+    );
+    expect(kept).toBe("漢".repeat(Math.floor(config.maxBodyBytes / 3)));
+  });
+
   it('fetchBody rejection yields resBody "[unavailable: <message>]" and incomplete true', async () => {
     const { log, entries } = setup(async () => {
       throw new Error("No resource with given identifier");

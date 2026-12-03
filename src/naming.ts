@@ -30,6 +30,11 @@ export function logFileName(startedAt: Date, pageUrl: string): string {
   const stamp =
     `${startedAt.getFullYear()}-${pad(startedAt.getMonth() + 1)}-${pad(startedAt.getDate())}` +
     `T${pad(startedAt.getHours())}-${pad(startedAt.getMinutes())}`;
-  const host = new URL(pageUrl).hostname.replace(/\./g, "-");
-  return `${stamp}-session-${host}.jsonl`;
+  // IPv6 literals bring "[", "]" and ":"; about: and file: URLs have no
+  // hostname at all.
+  const host = new URL(pageUrl).hostname
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return `${stamp}-session-${host === "" ? "local" : host}.jsonl`;
 }
