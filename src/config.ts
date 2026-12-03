@@ -4,6 +4,8 @@ export const config: {
   sensitiveHeaderNames: string[];
   sensitiveHeaderPatterns: RegExp[];
   sensitiveFieldNames: string[];
+  sensitiveFieldSubstrings: string[];
+  urlHeaderNames: string[];
   capturedResourceTypes: string[];
   maxBodyBytes: number;
 } = {
@@ -21,8 +23,20 @@ export const config: {
     /token/i,
     /secret/i,
   ],
-  // Query-param and body-field names. Compared after lowercasing and
-  // stripping "-" and "_", so list them in that normalized form.
+  // Header values that hold URLs; these also get query/fragment redaction.
+  urlHeaderNames: ["referer", "location", "origin", "content-location"],
+  // Query-param and body-field names. Both lists are compared after
+  // lowercasing and stripping "-" and "_", so use that normalized form.
+  // A name is sensitive if it contains any substring below...
+  sensitiveFieldSubstrings: [
+    "password",
+    "passwd",
+    "token",
+    "secret",
+    "apikey",
+    "jwt",
+  ],
+  // ...or equals any of these exactly.
   sensitiveFieldNames: [
     "password",
     "passwd",
@@ -37,7 +51,10 @@ export const config: {
     "session",
     "sessionid",
     "sessiontoken",
+    "sessionkey",
     "authorization",
+    "refresh",
+    "otp",
   ],
   capturedResourceTypes: ["XHR", "Fetch", "Document"],
   maxBodyBytes: 1_000_000,

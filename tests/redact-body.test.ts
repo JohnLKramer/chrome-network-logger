@@ -104,3 +104,53 @@ describe("redactBody", () => {
     );
   });
 });
+
+describe("redactBody JSON sniffing", () => {
+  it.each([
+    ["text/plain"],
+    ["text/json"],
+    [undefined],
+    ["text/plain;charset=UTF-8"],
+  ])("redacts a JSON body under %s", (type) => {
+    expect(redactBody(type, '{"password":"x","a":1}')).toEqual({
+      password: "[REDACTED]",
+      a: 1,
+    });
+  });
+
+  it("redacts JSON arrays with leading whitespace and no content type", () => {
+    expect(redactBody(undefined, '  [{"token":"x"}]')).toEqual([
+      { token: "[REDACTED]" },
+    ]);
+  });
+
+  it("redacts NDJSON line by line", () => {
+    const out = redactBody(
+      "application/x-ndjson",
+      '{"password":"x","a":1}\n{"auth_token":"y"}\n',
+    ) as string;
+    expect(
+      out
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l)),
+    ).toEqual([{ password: "[REDACTED]", a: 1 }, { auth_token: "[REDACTED]" }]);
+  });
+
+  it("falls back to key/value regex when JSON is invalid", () => {
+    const out = redactBody(
+      "application/json",
+      '{"password":"x\\"y","n":1, "otp": 123456, "ok":"fine", "u":"https://a?token=abc"',
+    ) as string;
+    expect(out).not.toContain('x\\"y');
+    expect(out).not.toContain("123456");
+    expect(out).not.toContain("abc");
+    expect(out).toContain('"ok":"fine"');
+    expect(out).toContain('"password":"[REDACTED]"');
+  });
+
+  it("falls back for invalid JSON under text/plain too", () => {
+    const out = redactBody("text/plain", '{"password":"x", oops') as string;
+    expect(out).toBe('{"password":"[REDACTED]", oops');
+  });
+});

@@ -76,3 +76,91 @@ describe("isSensitiveField", () => {
     expect(isSensitiveField("username")).toBe(false);
   });
 });
+
+describe("isSensitiveField variants", () => {
+  it.each([
+    "auth_token",
+    "csrf_token",
+    "authToken",
+    "new_password",
+    "currentPassword",
+    "oldPassword",
+    "api_key_id",
+    "secret_key",
+    "session_key",
+    "refresh",
+    "otp",
+    "X-Api-Key",
+  ])("redacts %s", (name) => {
+    expect(isSensitiveField(name)).toBe(true);
+  });
+
+  it.each(["username", "email", "page", "q", "sessions_count"])(
+    "does not redact %s",
+    (name) => {
+      expect(isSensitiveField(name)).toBe(false);
+    },
+  );
+});
+
+describe("redactHeaders values", () => {
+  const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln-_x";
+
+  it("redacts JWT and Bearer strings in non-sensitive header values", () => {
+    expect(
+      redactHeaders({ "X-Custom": `a ${jwt} b`, "X-Other": "Bearer abc123" }),
+    ).toEqual({ "X-Custom": "a [REDACTED] b", "X-Other": "[REDACTED]" });
+  });
+
+  it("runs URL-bearing header values through redactUrl", () => {
+    expect(
+      redactHeaders({
+        Referer: "https://a.com/x?access_token=opaque&q=1",
+        Location: "https://a.com/cb#access_token=opaque",
+        Origin: "https://a.com",
+        "Content-Location": "/x?token=abc",
+        "X-Forwarded-Url": "https://a.com/y?password=p",
+        "Content-Type": "text/html",
+      }),
+    ).toEqual({
+      Referer: "https://a.com/x?access_token=[REDACTED]&q=1",
+      Location: "https://a.com/cb#access_token=[REDACTED]",
+      Origin: "https://a.com",
+      "Content-Location": "/x?token=[REDACTED]",
+      "X-Forwarded-Url": "https://a.com/y?password=[REDACTED]",
+      "Content-Type": "text/html",
+    });
+  });
+});
+
+describe("redactUrl fragment and separators", () => {
+  it("redacts fragment params", () => {
+    expect(redactUrl("https://a.com/cb#access_token=opaque&state=1")).toBe(
+      "https://a.com/cb#access_token=[REDACTED]&state=1",
+    );
+  });
+
+  it("redacts fragment params after a hash route", () => {
+    expect(redactUrl("https://a.com/#/cb?access_token=opaque")).toBe(
+      "https://a.com/#/cb?access_token=[REDACTED]",
+    );
+  });
+
+  it("redacts query and fragment together", () => {
+    expect(redactUrl("https://a.com/x?token=a&q=1#id_token=b")).toBe(
+      "https://a.com/x?token=[REDACTED]&q=1#id_token=[REDACTED]",
+    );
+  });
+
+  it("handles ; separators in the query", () => {
+    expect(redactUrl("https://a.com/x?q=1;token=abc;r=2")).toBe(
+      "https://a.com/x?q=1;token=[REDACTED];r=2",
+    );
+  });
+
+  it("leaves a plain fragment unchanged", () => {
+    expect(redactUrl("https://a.com/x#section")).toBe(
+      "https://a.com/x#section",
+    );
+  });
+});

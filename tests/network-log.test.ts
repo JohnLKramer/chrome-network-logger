@@ -273,6 +273,49 @@ describe("NetworkLog", () => {
     expect(entries[0]!.incomplete).toBe(true);
   });
 
+  it("redacts query secrets in a redirect Location header", async () => {
+    const { log, entries } = setup();
+    log.handle("Network.requestWillBeSent", willBeSent("1"));
+    log.handle(
+      "Network.requestWillBeSent",
+      willBeSent("1", {
+        timestamp: 100.05,
+        redirectResponse: {
+          status: 302,
+          headers: { Location: "https://example.com/b?access_token=opaque" },
+        },
+      }),
+    );
+    await log.finish();
+    expect(entries[0]!.resHeaders).toEqual({
+      Location: "https://example.com/b?access_token=[REDACTED]",
+    });
+  });
+
+  it("a body handling exception is logged, emitted as unavailable, and does not block later entries", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const fetchBody: BodyFetcher = async (requestId) =>
+      requestId === "1"
+        ? { body: "!!!not base64!!!", base64Encoded: true }
+        : { body: '{"ok":true}', base64Encoded: false };
+    const { log, entries } = setup(fetchBody);
+    log.handle("Network.requestWillBeSent", willBeSent("1"));
+    log.handle("Network.requestWillBeSent", willBeSent("2"));
+    log.handle("Network.responseReceived", responseReceived("1"));
+    log.handle("Network.responseReceived", responseReceived("2"));
+    log.handle("Network.loadingFinished", finished("1"));
+    log.handle("Network.loadingFinished", finished("2"));
+    await expect(log.finish()).resolves.toBeUndefined();
+
+    expect(entries.map((e) => e.seq)).toEqual([0, 1]);
+    expect(entries[0]!.resBody).toMatch(/^\[unavailable: .+\]$/);
+    expect(entries[0]!.incomplete).toBe(true);
+    expect(entries[1]!.resBody).toEqual({ ok: true });
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    expect(String(errorSpy.mock.calls[0]![0])).toContain("1");
+    errorSpy.mockRestore();
+  });
+
   it("loadingFailed yields an entry with incomplete true and no status", async () => {
     const { log, entries } = setup();
     log.handle("Network.requestWillBeSent", willBeSent("1"));

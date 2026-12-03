@@ -20,6 +20,22 @@ function redactHeaderValue(name: string, value: string): string {
     : REDACTED;
 }
 
+function looksLikeAbsoluteUrl(value: string): boolean {
+  try {
+    new URL(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function redactOtherHeaderValue(name: string, value: string): string {
+  const isUrlValued =
+    config.urlHeaderNames.includes(name.toLowerCase()) ||
+    looksLikeAbsoluteUrl(value);
+  return isUrlValued ? redactUrl(value) : redactPatterns(value);
+}
+
 export function redactHeaders(
   headers: Record<string, string>,
 ): Record<string, string> {
@@ -27,14 +43,17 @@ export function redactHeaders(
   for (const [name, value] of Object.entries(headers)) {
     result[name] = isSensitiveHeader(name)
       ? redactHeaderValue(name, value)
-      : value;
+      : redactOtherHeaderValue(name, value);
   }
   return result;
 }
 
 export function isSensitiveField(name: string): boolean {
   const normalized = name.toLowerCase().replace(/[-_]/g, "");
-  return config.sensitiveFieldNames.includes(normalized);
+  return (
+    config.sensitiveFieldNames.includes(normalized) ||
+    config.sensitiveFieldSubstrings.some((part) => normalized.includes(part))
+  );
 }
 
 export function redactPatterns(text: string): string {
@@ -49,33 +68,64 @@ function decodeName(name: string): string {
   }
 }
 
-export function redactUrl(url: string): string {
-  try {
-    new URL(url);
-  } catch {
-    return redactPatterns(url);
-  }
-
-  const queryStart = url.indexOf("?");
-  if (queryStart === -1) return redactPatterns(url);
-
-  const fragmentStart = url.indexOf("#", queryStart);
-  const queryEnd = fragmentStart === -1 ? url.length : fragmentStart;
-  const query = url.slice(queryStart + 1, queryEnd);
-
-  const redactedQuery = query
-    .split("&")
+// Redacts "name=value" params separated by & or ;, keeping separators.
+// With hashRoute, a name like "/cb?access_token" is checked after its last "?".
+function redactParams(text: string, hashRoute = false): string {
+  return text
+    .split(/([&;])/)
     .map((param) => {
       const eq = param.indexOf("=");
       if (eq === -1) return param;
       const name = param.slice(0, eq);
-      return isSensitiveField(decodeName(name)) ? `${name}=${REDACTED}` : param;
+      const checked = hashRoute ? name.slice(name.lastIndexOf("?") + 1) : name;
+      return isSensitiveField(decodeName(checked))
+        ? `${name}=${REDACTED}`
+        : param;
     })
-    .join("&");
+    .join("");
+}
 
-  return redactPatterns(
-    url.slice(0, queryStart + 1) + redactedQuery + url.slice(queryEnd),
+// Works on absolute and relative URLs and on arbitrary strings: anything
+// after a "?" or "#" is treated as params, which can only over-redact.
+export function redactUrl(url: string): string {
+  const fragmentStart = url.indexOf("#");
+  const beforeFragment =
+    fragmentStart === -1 ? url : url.slice(0, fragmentStart);
+  const fragment = fragmentStart === -1 ? "" : url.slice(fragmentStart);
+
+  const queryStart = beforeFragment.indexOf("?");
+  const withQuery =
+    queryStart === -1
+      ? beforeFragment
+      : beforeFragment.slice(0, queryStart + 1) +
+        redactParams(beforeFragment.slice(queryStart + 1));
+  const withFragment = fragment
+    ? `#${redactParams(fragment.slice(1), true)}`
+    : "";
+
+  return redactPatterns(withQuery + withFragment);
+}
+
+const JSON_PAIR =
+  /("(?:[^"\\]|\\.)*"\s*:\s*)("(?:[^"\\]|\\.)*"|[^\s,{}[\]"]+)/g;
+const KEY_VALUE = /([\w.%-]+)=([^&;\s"']+)/g;
+
+// For bodies that look like JSON but do not parse: redact by pattern.
+function redactUnparsed(text: string): string {
+  const pairs = text.replace(JSON_PAIR, (match, key: string, _value) => {
+    const name = key.slice(0, key.lastIndexOf('"') + 1);
+    let parsed: string;
+    try {
+      parsed = JSON.parse(name) as string;
+    } catch {
+      parsed = name.slice(1, -1);
+    }
+    return isSensitiveField(parsed) ? `${key}"${REDACTED}"` : match;
+  });
+  const keyValues = pairs.replace(KEY_VALUE, (match, name: string) =>
+    isSensitiveField(decodeName(name)) ? `${name}=${REDACTED}` : match,
   );
+  return redactPatterns(keyValues);
 }
 
 function redactJsonString(value: string): string {
@@ -84,7 +134,7 @@ function redactJsonString(value: string): string {
     try {
       return JSON.stringify(redactJson(JSON.parse(trimmed)));
     } catch {
-      // Not valid JSON; fall through to pattern redaction.
+      return redactUnparsed(value);
     }
   }
   return redactPatterns(value);
@@ -139,6 +189,31 @@ function redactMultipart(boundary: string, body: string): string {
   return redacted.join(delimiter);
 }
 
+function looksLikeJson(body: string): boolean {
+  const trimmed = body.trimStart();
+  return trimmed.startsWith("{") || trimmed.startsWith("[");
+}
+
+// Whole-body JSON first, then NDJSON (every non-empty line must parse).
+function redactJsonBody(body: string): unknown {
+  try {
+    return redactJson(JSON.parse(body));
+  } catch {
+    // Not a single JSON document; try NDJSON below.
+  }
+  const lines = body.split(/\r?\n/).filter((line) => line.trim() !== "");
+  if (lines.length > 1) {
+    try {
+      return lines
+        .map((line) => JSON.stringify(redactJson(JSON.parse(line))))
+        .join("\n");
+    } catch {
+      // Not NDJSON either.
+    }
+  }
+  return redactUnparsed(body);
+}
+
 export function redactBody(
   contentType: string | undefined,
   body: string,
@@ -147,11 +222,7 @@ export function redactBody(
   const type = rawType.trim().toLowerCase();
 
   if (type === "application/json" || type.endsWith("+json")) {
-    try {
-      return redactJson(JSON.parse(body));
-    } catch {
-      return redactPatterns(body);
-    }
+    return redactJsonBody(body);
   }
   if (type === "application/x-www-form-urlencoded") return redactForm(body);
   if (type === "multipart/form-data") {
@@ -161,5 +232,6 @@ export function redactBody(
     // Without a boundary we cannot find field names, so withhold the body.
     return boundary ? redactMultipart(boundary, body) : REDACTED;
   }
+  if (looksLikeJson(body)) return redactJsonBody(body);
   return redactPatterns(body);
 }

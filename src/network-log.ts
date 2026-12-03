@@ -193,7 +193,16 @@ export class NetworkLog {
 
     const task = this.fetchBody(params.requestId, sessionId).then(
       (fetched) => {
-        state.entry.resBody = responseBody(fetched, state.resContentType);
+        try {
+          state.entry.resBody = responseBody(fetched, state.resContentType);
+        } catch (error: unknown) {
+          // Keep the log streaming: emit this entry as unavailable.
+          console.error(
+            `[network-logger] response body handling failed for request ${params.requestId}: ${errorMessage(error)}`,
+          );
+          state.entry.resBody = `[unavailable: ${errorMessage(error)}]`;
+          state.entry.incomplete = true;
+        }
       },
       (error: unknown) => {
         state.entry.resBody = `[unavailable: ${errorMessage(error)}]`;
