@@ -1,0 +1,20 @@
+{
+  "name": "chrome-network-logger",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "esbuild src/background.ts --bundle --format=iife --platform=browser --target=chrome120 --outfile=dist/background.js && cp manifest.json dist/manifest.json && rm -rf dist/icons && cp -R icons dist/icons",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "format": "prettier --write ."
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.3.9",
+    "esbuild": "^0.28.2",
+    "fake-indexeddb": "^6.2.8",
+    "prettier": "^3.10.2",
+    "typescript": "^7.0.2",
+    "vitest": "^4.1.12"
+  }
+}
