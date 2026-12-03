@@ -62,6 +62,9 @@ const ui: ToggleUi = { showRecording, showStopped, showFailure };
 // Top level, so the listeners exist whenever Chrome wakes the worker.
 registerListeners(onRecorderEvent);
 chrome.action.onClicked.addListener((tab) => void toggle(tab, ui));
+// Wakes the worker at browser start, so a recording cut off by quitting
+// the browser is written by the resume below without waiting for a click.
+chrome.runtime.onStartup.addListener(() => {});
 
 resumeIfRecording()
   .then(async () => {
